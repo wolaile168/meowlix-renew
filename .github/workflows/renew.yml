@@ -105,6 +105,8 @@ jobs:
           SERVER_ID: ${{ secrets.SERVER_ID }}
           COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
           COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
+          EMAIL: ${{ secrets.EMAIL }}
+          PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           IS_PROXY: ${{ env.IS_PROXY }}
@@ -120,7 +122,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           OLD_COOKIE: ${{ secrets.COOKIE_VALUE }}
+          OLD_COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
         run: |
+          # 1) 会话 Cookie 名称变化时同步更新 COOKIE_NAME
+          if [ -f new_cookie_name.txt ]; then
+            NEW_NAME="$(tr -d '\r\n' < new_cookie_name.txt)"
+            if [ -n "$NEW_NAME" ] && [ "$NEW_NAME" != "$OLD_COOKIE_NAME" ]; then
+              echo "🔑 会话 Cookie 名变更: $OLD_COOKIE_NAME -> $NEW_NAME"
+              if [ -n "$GH_TOKEN" ]; then
+                gh secret set COOKIE_NAME --body "$NEW_NAME" && echo "✅ 已自动更新 GitHub Secret: COOKIE_NAME"
+              else
+                echo "⚠️ 未配置 GH_PAT Secret，无法自动回写 COOKIE_NAME"
+              fi
+            fi
+          fi
+          # 2) Cookie 值变化时更新 COOKIE_VALUE
           if [ ! -f new_cookie.txt ]; then
             echo "ℹ️ Cookie 未变化或无新 Cookie，跳过更新"
             exit 0
