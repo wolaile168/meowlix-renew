@@ -86,12 +86,26 @@ jobs:
           nohup ./sing-box run -c config.json > sing-box.log 2>&1 &
           sleep 3
           if pgrep -f "sing-box run" >/dev/null; then
-            echo "IS_PROXY=true" >> $GITHUB_ENV
-            echo "PROXY_SERVER=http://127.0.0.1:1081" >> $GITHUB_ENV
-            echo "[INFO] 代理已启动: http://127.0.0.1:1081"
-            curl -x "http://127.0.0.1:1081" -sS -o /dev/null --max-time 20 \
-              -w "代理预检 %{http_code} time=%{time_total}s  https://freegp.meowlix.cc/\n" "https://freegp.meowlix.cc/" \
-              || echo "⚠️ 代理访问目标站点失败（可能是节点问题，继续尝试）"
+            echo "[INFO] sing-box 已启动: http://127.0.0.1:1081，开始预检节点连通性..."
+            PROXY_OK=0
+            for i in 1 2 3; do
+              CODE=$(curl -x "http://127.0.0.1:1081" -s -o /dev/null --max-time 20 \
+                -w "%{http_code}" "https://freegp.meowlix.cc/auth/login" 2>/dev/null || true)
+              CODE="${CODE:-000}"
+              echo "代理预检 ($i/3): HTTP $CODE"
+              if [ "$CODE" != "000" ] && [ -n "$CODE" ]; then PROXY_OK=1; break; fi
+              sleep 2
+            done
+            if [ "$PROXY_OK" = "1" ]; then
+              echo "IS_PROXY=true" >> $GITHUB_ENV
+              echo "PROXY_SERVER=http://127.0.0.1:1081" >> $GITHUB_ENV
+              echo "[INFO] 代理可用，使用代理模式"
+            else
+              echo "[WARN] 代理节点无法访问目标站点（Connection reset / 超时），自动回退直连"
+              tail -10 sing-box.log || true
+              pkill -f "sing-box run" || true
+              echo "IS_PROXY=false" >> $GITHUB_ENV
+            fi
           else
             echo "[WARN] sing-box 启动失败，回退直连"
             tail -10 sing-box.log || true
