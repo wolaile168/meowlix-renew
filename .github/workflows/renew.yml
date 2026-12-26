@@ -25,11 +25,26 @@ jobs:
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -r rm -f
 
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils fonts-noto-cjk
+          sudo apt-get install -y xvfb x11-utils fonts-noto-cjk jq
           pip install -U pip
-          pip install patchright requests
-          patchright install chromium
-          patchright install-deps
+          pip install -r requirements.txt
+          python -m patchright install chromium
+          python -m patchright install-deps || true
+
+      - name: 缓存 Chromium 与浏览器配置目录
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            patchright_profile
+          key: meowlix-pw-${{ github.run_id }}
+          restore-keys: |
+            meowlix-pw-
+
+      - name: 清理配置目录残留锁文件
+        run: |
+          # 上次运行被强杀会残留 SingletonLock，缓存恢复到新主机后 Chromium 会误判「目录被占用」而启动失败
+          rm -f patchright_profile/Singleton* patchright_profile/DevToolsActivePort 2>/dev/null || true
 
       - name: 启动虚拟显示 (Xvfb)
         run: |
@@ -43,26 +58,46 @@ jobs:
             sleep 1
           done
 
-      - name: 代理（可选，失败则直连）
-        continue-on-error: true
+      - name: 配置代理（sing-box，多协议 / 多节点）
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
+          LISTEN_PORT: 1081
         run: |
           if [ -z "$NODE_LINK" ]; then
-            echo "未配置 NODE_LINK，使用直连"
+            echo "[INFO] 未配置 NODE_LINK，使用直连"
             echo "IS_PROXY=false" >> $GITHUB_ENV
             exit 0
           fi
           set +e
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
-          RC=$?
-          set -e
-          if ss -lnt 2>/dev/null | grep -q ':1081 ' || netstat -lnt 2>/dev/null | grep -q ':1081 '; then
+          # 优先取最新稳定版 sing-box（anytls 需要 >= 1.12），失败回退 v1.14.11
+          VER=$(curl -s --max-time 15 https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+' | head -1)
+          [ -z "$VER" ] && VER="v1.14.11"
+          VNUM="${VER#v}"
+          echo "[INFO] sing-box 版本: $VER"
+          if ! wget -q "https://github.com/SagerNet/sing-box/releases/download/${VER}/sing-box-${VNUM}-linux-amd64.tar.gz" -O sb.tar.gz; then
+            echo "[WARN] ${VER} 下载失败，回退 v1.14.11"
+            VNUM="1.14.11"
+            wget -q "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz" -O sb.tar.gz
+          fi
+          tar xzf sb.tar.gz --strip-components=1 "sing-box-${VNUM}-linux-amd64/sing-box"
+          chmod +x sing-box
+          # 解析 NODE_LINK（支持换行/逗号分隔的多条链接、多协议）→ config.json（HTTP 入站 127.0.0.1:1081）
+          python3 scripts/build_proxy.py
+          nohup ./sing-box run -c config.json > sing-box.log 2>&1 &
+          sleep 3
+          if pgrep -f "sing-box run" >/dev/null; then
             echo "IS_PROXY=true" >> $GITHUB_ENV
             echo "PROXY_SERVER=http://127.0.0.1:1081" >> $GITHUB_ENV
+            echo "[INFO] 代理已启动: http://127.0.0.1:1081"
+            curl -x "http://127.0.0.1:1081" -sS -o /dev/null --max-time 20 \
+              -w "代理预检 %{http_code} time=%{time_total}s  https://freegp.meowlix.cc/\n" "https://freegp.meowlix.cc/" \
+              || echo "⚠️ 代理访问目标站点失败（可能是节点问题，继续尝试）"
           else
+            echo "[WARN] sing-box 启动失败，回退直连"
+            tail -10 sing-box.log || true
             echo "IS_PROXY=false" >> $GITHUB_ENV
           fi
+          set -e
 
       - name: 运行续期
         run: python app.py
@@ -74,20 +109,29 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           IS_PROXY: ${{ env.IS_PROXY }}
           PROXY_SERVER: ${{ env.PROXY_SERVER }}
+          BROWSER_TZ: ${{ secrets.BROWSER_TZ }}
+          BROWSER_LANG: en-US
+          USER_DATA_DIR: ${{ github.workspace }}/patchright_profile
+          NOTIFY_COOLDOWN: ${{ vars.NOTIFY_COOLDOWN || 'true' }}
 
       - name: 自动更新 Cookie Secret
         if: always()
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
+          OLD_COOKIE: ${{ secrets.COOKIE_VALUE }}
         run: |
           if [ ! -f new_cookie.txt ]; then
-            echo "ℹ️ 未生成 new_cookie.txt，跳过更新"
+            echo "ℹ️ Cookie 未变化或无新 Cookie，跳过更新"
             exit 0
           fi
           NEW_VAL="$(tr -d '\r\n' < new_cookie.txt)"
           if [ -z "$NEW_VAL" ]; then
             echo "⚠️ new_cookie.txt 为空，跳过更新"
+            exit 0
+          fi
+          if [ "$NEW_VAL" = "$OLD_COOKIE" ]; then
+            echo "ℹ️ Cookie 与当前 Secret 一致，无需更新"
             exit 0
           fi
           echo "🔑 提取到新 Cookie 长度: ${#NEW_VAL}"
@@ -102,10 +146,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: screenshots-and-state
+          name: screenshots-${{ github.run_id }}
           path: |
             *.png
             state.json
+            sing-box.log
+          retention-days: 7
           if-no-files-found: ignore
 
       - name: 清理旧运行（仅保留最近5次）
@@ -115,7 +161,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "🧹 清理旧的工作流运行记录，仅保留最近 5 次（本次 + 最近 4 次已完成历史）..."
-          # 获取当前工作流已完成的历史运行（排除本次 run），按创建时间倒序，跳过前 4 个，删除其余
           OLD_IDS=$(gh run list \
             --workflow "${{ github.workflow }}" \
             --limit 100 \
@@ -136,3 +181,10 @@ jobs:
           done
 
           echo "✅ 清理完成，当前保留最近 5 次运行记录及对应截图/state 产物"
+
+      - name: 清理代理进程
+        if: always()
+        continue-on-error: true
+        run: |
+          pkill -f "sing-box run" || true
+          rm -f sing-box config.json sb.tar.gz 2>/dev/null || true
