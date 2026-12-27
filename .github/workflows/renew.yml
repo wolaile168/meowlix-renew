@@ -1,27 +1,53 @@
 name: Meowlix FreeGP Renew
 
 on:
+  schedule:
+    # 每天 05:15 UTC（北京时间 13:15）自动续期；按需修改
+    - cron: "15 5 * * *"
   workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: meowlix-renew
+  cancel-in-progress: false
 
 jobs:
   renew:
+    if: success()
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: write
-      actions: write
+    env:
+      BASE_URL: https://freegp.meowlix.cc
+      SERVER_ID: ${{ secrets.SERVER_ID }}
+      COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
+      COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
+      EMAIL: ${{ secrets.EMAIL }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      BROWSER_TZ: ${{ secrets.BROWSER_TZ }}
+      BROWSER_LANG: en-US
+      USER_DATA_DIR: ${{ github.workspace }}/patchright_profile
+      NOTIFY_COOLDOWN: "true"
+      NODE_LINK: ${{ secrets.NODE_LINK }}
+      LISTEN_PORT: "1081"
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
-      - name: 安装依赖
+      - name: 安装依赖与浏览器
         run: |
           # 清理预装的微软源，避免 packages.microsoft.com 403 导致 apt 更新失败
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -r rm -f
-
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils fonts-noto-cjk jq
           pip install -U pip
@@ -29,7 +55,7 @@ jobs:
           python -m patchright install chromium
           python -m patchright install-deps || true
 
-      - name: 缓存 Chromium 与浏览器配置目录
+      - name: 恢复浏览器缓存
         uses: actions/cache@v4
         with:
           path: |
@@ -39,12 +65,12 @@ jobs:
           restore-keys: |
             meowlix-pw-
 
-      - name: 清理配置目录残留锁文件
+      - name: 清理 Chromium 残留锁
         run: |
           # 上次运行被强杀会残留 SingletonLock，缓存恢复到新主机后 Chromium 会误判「目录被占用」而启动失败
           rm -f patchright_profile/Singleton* patchright_profile/DevToolsActivePort 2>/dev/null || true
 
-      - name: 启动虚拟显示 (Xvfb)
+      - name: 启动 Xvfb
         run: |
           nohup Xvfb :99 -screen 0 1920x1080x24 -ac -nolisten tcp > /tmp/xvfb.log 2>&1 &
           echo "DISPLAY=:99" >> $GITHUB_ENV
@@ -56,10 +82,7 @@ jobs:
             sleep 1
           done
 
-      - name: 配置代理（sing-box，多协议 / 多节点）
-        env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
-          LISTEN_PORT: 1081
+      - name: 启动 sing-box 代理
         run: |
           if [ -z "$NODE_LINK" ]; then
             echo "[INFO] 未配置 NODE_LINK，使用直连"
@@ -111,31 +134,25 @@ jobs:
           fi
           set -e
 
-      - name: 运行续期
+      - name: 执行续期
+        id: renew
         run: python app.py
-        env:
-          SERVER_ID: ${{ secrets.SERVER_ID }}
-          COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
-          COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
-          EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          IS_PROXY: ${{ env.IS_PROXY }}
-          PROXY_SERVER: ${{ env.PROXY_SERVER }}
-          BROWSER_TZ: ${{ secrets.BROWSER_TZ }}
-          BROWSER_LANG: en-US
-          USER_DATA_DIR: ${{ github.workspace }}/patchright_profile
-          NOTIFY_COOLDOWN: ${{ vars.NOTIFY_COOLDOWN || 'true' }}
 
-      - name: 自动更新 Cookie Secret
+      - name: 回写 Cookie Secret
         if: always()
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           OLD_COOKIE: ${{ secrets.COOKIE_VALUE }}
           OLD_COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
+          RENEW_OUTCOME: ${{ steps.renew.outcome }}
         run: |
+          # 只有「续期成功」或「会话确认有效（如账密回退登录成功，Cookie 已刷新）」才允许回写，
+          # 避免失败时用失效 Cookie 覆盖当前有效的 Secret。
+          SESSION_VALID="$(jq -r '.session_valid // false' session_state.json 2>/dev/null || echo false)"
+          if [ "$RENEW_OUTCOME" != "success" ] && [ "$SESSION_VALID" != "true" ]; then
+            echo "⚠️ 续期未成功且会话无效（outcome=$RENEW_OUTCOME, session_valid=$SESSION_VALID），跳过回写，保留原 Secret"
+            exit 0
+          fi
           # 1) 会话 Cookie 名称变化时同步更新 COOKIE_NAME
           if [ -f new_cookie_name.txt ]; then
             NEW_NAME="$(tr -d '\r\n' < new_cookie_name.txt)"
@@ -170,7 +187,7 @@ jobs:
           gh secret set COOKIE_VALUE --body "$NEW_VAL"
           echo "✅ 已自动更新 GitHub Secret: COOKIE_VALUE"
 
-      - name: 上传截图与状态
+      - name: 上传截图与诊断产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -178,41 +195,37 @@ jobs:
           path: |
             *.png
             state.json
+            session_state.json
             sing-box.log
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: 清理旧运行（仅保留最近5次）
+      - name: 清理旧运行记录
         if: always()
-        continue-on-error: true
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           echo "🧹 清理旧的工作流运行记录，仅保留最近 5 次（本次 + 最近 4 次已完成历史）..."
           OLD_IDS=$(gh run list \
-            --workflow "${{ github.workflow }}" \
+            --workflow "Meowlix FreeGP Renew" \
             --limit 100 \
             --json databaseId,status,createdAt \
             --jq 'sort_by(.createdAt) | reverse | .[] | select((.databaseId|tostring) != env.GITHUB_RUN_ID and .status == "completed") | .databaseId' \
             | tail -n +5)
-
           if [ -z "$OLD_IDS" ]; then
             echo "✅ 历史运行不超过 4 次，无需清理"
             exit 0
           fi
-
           echo "$OLD_IDS" | while read -r id; do
             if [ -n "$id" ]; then
               echo "🗑️ 删除旧运行 ID: $id"
               gh run delete "$id" || echo "⚠️ 删除 $id 失败（可能已删除）"
             fi
           done
-
           echo "✅ 清理完成，当前保留最近 5 次运行记录及对应截图/state 产物"
 
-      - name: 清理代理进程
+      - name: 收尾清理
         if: always()
-        continue-on-error: true
         run: |
           pkill -f "sing-box run" || true
           rm -f sing-box config.json sb.tar.gz 2>/dev/null || true
