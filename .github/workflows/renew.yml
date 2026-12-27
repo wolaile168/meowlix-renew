@@ -49,7 +49,7 @@ jobs:
           # 清理预装的微软源，避免 packages.microsoft.com 403 导致 apt 更新失败
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -r rm -f
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils fonts-noto-cjk jq
+          sudo apt-get install -y xvfb x11-utils xdotool fonts-noto-cjk jq
           pip install -U pip
           pip install -r requirements.txt
           python -m patchright install chromium
