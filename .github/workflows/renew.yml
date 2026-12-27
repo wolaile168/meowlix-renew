@@ -17,23 +17,23 @@ concurrency:
 jobs:
   renew:
     if: success()
-    runs-on: ubuntu-latest
+    # v11：改为 windows-latest —— SeleniumBase UC 模式的真实桌面点击（uc_gui_click_captcha / ctypes）
+    # 在 Windows runner 上最稳，参考 eooce/Auto-Renew-Bothosting
+    runs-on: windows-latest
     timeout-minutes: 30
     env:
       BASE_URL: https://freegp.meowlix.cc
       SERVER_ID: ${{ secrets.SERVER_ID }}
-      COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
-      COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
       EMAIL: ${{ secrets.EMAIL }}
       PASSWORD: ${{ secrets.PASSWORD }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
       BROWSER_TZ: ${{ secrets.BROWSER_TZ }}
       BROWSER_LANG: en-US
-      USER_DATA_DIR: ${{ github.workspace }}/patchright_profile
       NOTIFY_COOLDOWN: "true"
       NODE_LINK: ${{ secrets.NODE_LINK }}
-      LISTEN_PORT: "1081"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
 
     steps:
       - name: Checkout
@@ -44,155 +44,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 安装依赖与浏览器
+      - name: 安装依赖（SeleniumBase UC + chromedriver + pyautogui）
+        shell: pwsh
         run: |
-          # 清理预装的微软源，避免 packages.microsoft.com 403 导致 apt 更新失败
-          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -r rm -f
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool fonts-noto-cjk jq
-          pip install -U pip
+          python -m pip install --upgrade pip
           pip install -r requirements.txt
-          python -m patchright install chromium
-          python -m patchright install-deps || true
-          # 安装真实 Google Chrome（patchright 官方推荐，Cloudflare Turnstile 通过率明显高于 bundled chromium）；失败则回退 chromium
-          if ! command -v google-chrome >/dev/null 2>&1; then
-            wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb \
-              && sudo apt-get install -y /tmp/chrome.deb \
-              && echo "✅ Google Chrome 已安装: $(google-chrome --version)" \
-              || echo "[WARN] Google Chrome 安装失败，回退 patchright chromium"
-          fi
+          seleniumbase install chromedriver
 
-      - name: 恢复浏览器缓存
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            patchright_profile
-          key: meowlix-pw-${{ github.run_id }}
-          restore-keys: |
-            meowlix-pw-
-
-      - name: 清理 Chromium 残留锁
-        run: |
-          # 上次运行被强杀会残留 SingletonLock，缓存恢复到新主机后 Chromium 会误判「目录被占用」而启动失败
-          rm -f patchright_profile/Singleton* patchright_profile/DevToolsActivePort 2>/dev/null || true
-
-      - name: 启动 Xvfb
-        run: |
-          nohup Xvfb :99 -screen 0 1920x1080x24 -ac -nolisten tcp > /tmp/xvfb.log 2>&1 &
-          echo "DISPLAY=:99" >> $GITHUB_ENV
-          for i in {1..30}; do
-            if [ -S /tmp/.X11-unix/X99 ]; then
-              echo "✅ Xvfb 已在 :99 就绪"
-              break
-            fi
-            sleep 1
-          done
-
-      - name: 启动 sing-box 代理
-        run: |
-          if [ -z "$NODE_LINK" ]; then
-            echo "[INFO] 未配置 NODE_LINK，使用直连"
-            echo "IS_PROXY=false" >> $GITHUB_ENV
-            exit 0
-          fi
-          set +e
-          # 优先取最新稳定版 sing-box（anytls 需要 >= 1.12），失败回退 v1.14.11
-          VER=$(curl -s --max-time 15 https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+' | head -1)
-          [ -z "$VER" ] && VER="v1.14.11"
-          VNUM="${VER#v}"
-          echo "[INFO] sing-box 版本: $VER"
-          if ! wget -q "https://github.com/SagerNet/sing-box/releases/download/${VER}/sing-box-${VNUM}-linux-amd64.tar.gz" -O sb.tar.gz; then
-            echo "[WARN] ${VER} 下载失败，回退 v1.14.11"
-            VNUM="1.14.11"
-            wget -q "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz" -O sb.tar.gz
-          fi
-          tar xzf sb.tar.gz --strip-components=1 "sing-box-${VNUM}-linux-amd64/sing-box"
-          chmod +x sing-box
-          # 解析 NODE_LINK（支持换行/逗号分隔的多条链接、多协议）→ config.json（HTTP 入站 127.0.0.1:1081）
-          python3 scripts/build_proxy.py
-          nohup ./sing-box run -c config.json > sing-box.log 2>&1 &
-          sleep 3
-          if pgrep -f "sing-box run" >/dev/null; then
-            echo "[INFO] sing-box 已启动: http://127.0.0.1:1081，开始预检节点连通性..."
-            PROXY_OK=0
-            for i in 1 2 3; do
-              CODE=$(curl -x "http://127.0.0.1:1081" -s -o /dev/null --max-time 20 \
-                -w "%{http_code}" "https://freegp.meowlix.cc/auth/login" 2>/dev/null || true)
-              CODE="${CODE:-000}"
-              echo "代理预检 ($i/3): HTTP $CODE"
-              if [ "$CODE" != "000" ] && [ -n "$CODE" ]; then PROXY_OK=1; break; fi
-              sleep 2
-            done
-            if [ "$PROXY_OK" = "1" ]; then
-              echo "IS_PROXY=true" >> $GITHUB_ENV
-              echo "PROXY_SERVER=http://127.0.0.1:1081" >> $GITHUB_ENV
-              echo "[INFO] 代理可用，使用代理模式"
-            else
-              echo "[WARN] 代理节点无法访问目标站点（Connection reset / 超时），自动回退直连"
-              tail -10 sing-box.log || true
-              pkill -f "sing-box run" || true
-              echo "IS_PROXY=false" >> $GITHUB_ENV
-            fi
-          else
-            echo "[WARN] sing-box 启动失败，回退直连"
-            tail -10 sing-box.log || true
-            echo "IS_PROXY=false" >> $GITHUB_ENV
-          fi
-          set -e
+      - name: 启动 sing-box 代理（NODE_LINK 可选：vless/vmess/trojan/hysteria2/tuic/anytls/socks5）
+        id: proxy
+        continue-on-error: true
+        shell: pwsh
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+          SKIP_WS_PROBE: "0"
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
 
       - name: 执行续期
         id: renew
+        shell: pwsh
         run: python app.py
-
-      - name: 回写 Cookie Secret
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-          OLD_COOKIE: ${{ secrets.COOKIE_VALUE }}
-          OLD_COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
-          RENEW_OUTCOME: ${{ steps.renew.outcome }}
-        run: |
-          # 只有「续期成功」或「会话确认有效（如账密回退登录成功，Cookie 已刷新）」才允许回写，
-          # 避免失败时用失效 Cookie 覆盖当前有效的 Secret。
-          SESSION_VALID="$(jq -r '.session_valid // false' session_state.json 2>/dev/null || echo false)"
-          if [ "$RENEW_OUTCOME" != "success" ] && [ "$SESSION_VALID" != "true" ]; then
-            echo "⚠️ 续期未成功且会话无效（outcome=$RENEW_OUTCOME, session_valid=$SESSION_VALID），跳过回写，保留原 Secret"
-            exit 0
-          fi
-          # 1) 会话 Cookie 名称变化时同步更新 COOKIE_NAME
-          if [ -f new_cookie_name.txt ]; then
-            NEW_NAME="$(tr -d '\r\n' < new_cookie_name.txt)"
-            if [ -n "$NEW_NAME" ] && [ "$NEW_NAME" != "$OLD_COOKIE_NAME" ]; then
-              echo "🔑 会话 Cookie 名变更: $OLD_COOKIE_NAME -> $NEW_NAME"
-              if [ -n "$GH_TOKEN" ]; then
-                gh secret set COOKIE_NAME --body "$NEW_NAME" && echo "✅ 已自动更新 GitHub Secret: COOKIE_NAME"
-              else
-                echo "⚠️ 未配置 GH_PAT Secret，无法自动回写 COOKIE_NAME"
-              fi
-            fi
-          fi
-          # 2) Cookie 值变化时更新 COOKIE_VALUE
-          if [ ! -f new_cookie.txt ]; then
-            echo "ℹ️ Cookie 未变化或无新 Cookie，跳过更新"
-            exit 0
-          fi
-          NEW_VAL="$(tr -d '\r\n' < new_cookie.txt)"
-          if [ -z "$NEW_VAL" ]; then
-            echo "⚠️ new_cookie.txt 为空，跳过更新"
-            exit 0
-          fi
-          if [ "$NEW_VAL" = "$OLD_COOKIE" ]; then
-            echo "ℹ️ Cookie 与当前 Secret 一致，无需更新"
-            exit 0
-          fi
-          echo "🔑 提取到新 Cookie 长度: ${#NEW_VAL}"
-          if [ -z "$GH_TOKEN" ]; then
-            echo "⚠️ 未配置 GH_PAT Secret，无法自动回写 Secret；可从 artifact 的 state.json 手动获取"
-            exit 0
-          fi
-          gh secret set COOKIE_VALUE --body "$NEW_VAL"
-          echo "✅ 已自动更新 GitHub Secret: COOKIE_VALUE"
 
       - name: 上传截图与诊断产物
         if: always()
@@ -201,14 +72,24 @@ jobs:
           name: screenshots-${{ github.run_id }}
           path: |
             *.png
-            state.json
             session_state.json
             sing-box.log
+            sing-box.err
+            config.sanitized.json
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: 清理进程和临时文件
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Force -ErrorAction SilentlyContinue sing-box.exe, sing-box-config.json, config.sanitized.json, sing-box.log, sing-box.err, *.zip
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue sing-box-*-windows-amd64
+
       - name: 清理旧运行记录
         if: always()
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
@@ -230,9 +111,3 @@ jobs:
             fi
           done
           echo "✅ 清理完成，当前保留最近 5 次运行记录及对应截图/state 产物"
-
-      - name: 收尾清理
-        if: always()
-        run: |
-          pkill -f "sing-box run" || true
-          rm -f sing-box config.json sb.tar.gz 2>/dev/null || true
