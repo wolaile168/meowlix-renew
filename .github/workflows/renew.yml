@@ -22,8 +22,7 @@ concurrency:
 jobs:
   renew:
     if: success()
-    # v11：改为 windows-latest —— SeleniumBase UC 模式的真实桌面点击（uc_gui_click_captcha / ctypes）
-    # 在 Windows runner 上最稳，参考 eooce/Auto-Renew-Bothosting
+    # Windows runner 提供真实桌面会话，SeleniumBase UC 的真实点击（uc_gui_click_captcha）才能生效
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -42,10 +41,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -72,7 +71,7 @@ jobs:
 
       - name: 上传截图与诊断产物
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: screenshots-${{ github.run_id }}
           path: |
@@ -96,7 +95,8 @@ jobs:
         if: always()
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
+          # 优先用 GH_PAT（若配置了），未配置则回退到内置 github.token（permissions 已含 actions: write）
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
         run: |
           echo "🧹 清理旧的工作流运行记录，仅保留最近 5 次（本次 + 最近 4 次已完成历史）..."
           OLD_IDS=$(gh run list \
@@ -104,9 +104,9 @@ jobs:
             --limit 100 \
             --json databaseId,status,createdAt \
             --jq 'sort_by(.createdAt) | reverse | .[] | select((.databaseId|tostring) != env.GITHUB_RUN_ID and .status == "completed") | .databaseId' \
-            | tail -n +5)
+            2>/dev/null | tail -n +5 || true)
           if [ -z "$OLD_IDS" ]; then
-            echo "✅ 历史运行不超过 4 次，无需清理"
+            echo "✅ 无需清理（历史已完成运行不超过 4 次，或 gh 查询为空）"
             exit 0
           fi
           echo "$OLD_IDS" | while read -r id; do
