@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+把环境变量 NODE_LINK 里的节点链接解析成 sing-box config.json。
+
+支持：
+  hysteria2:// / hy2://、anytls://、vless://（tcp/ws/grpc + tls/reality）、
+  trojan://、ss://（SIP002）、vmess://（base64 JSON）
+支持多条链接（换行或逗号分隔）；单节点直连，多节点用 urltest 自动选优。
+
+输出：本地 HTTP 代理入站 127.0.0.1:${LISTEN_PORT:-1081}
+"""
+import base64
+import json
+import os
+import re
+import sys
+from urllib.parse import urlparse, parse_qs, unquote
+
+LISTEN_PORT = int(os.environ.get("LISTEN_PORT") or 1081)
+OUT_FILE = os.environ.get("OUT_FILE") or "config.json"
+
+
+def info(msg):
+    print(f"[INFO] {msg}", flush=True)
+
+
+def b64d(s):
+    s = s.strip().replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    return base64.b64decode(s).decode("utf-8", "replace")
+
+
+def truthy(v):
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def qget(q, *keys, default=None):
+    for k in keys:
+        if k in q and q[k]:
+            return q[k][0]
+    return default
+
+
+def tls_obj(q, default_sni=None, insecure_default=False):
+    tls = {
+        "enabled": True,
+        "insecure": truthy(qget(q, "insecure", "allowInsecure", "skip-cert-verify", default="0")) or insecure_default,
+    }
+    sni = qget(q, "sni", "peer", "servername") or default_sni
+    if sni:
+        tls["server_name"] = sni
+    alpn = qget(q, "alpn")
+    if alpn:
+        tls["alpn"] = [a.strip() for a in alpn.split(",") if a.strip()]
+    fp = qget(q, "fp", "fingerprint")
+    if fp:
+        tls["utls"] = {"enabled": True, "fingerprint": fp}
+    return tls
+
+
+def parse_uri(link, idx):
+    """返回 (outbound_dict, 节点名) 或 None"""
+    link = link.strip()
+    if not link:
+        return None
+    tag = f"node-{idx}"
+
+    # ---------------- hysteria2 ----------------
+    if link.startswith("hysteria2://") or link.startswith("hy2://"):
+        u = urlparse(re.sub(r"^hy2://", "hysteria2://", link))
+        q = parse_qs(u.query)
+        auth = unquote(u.username or "")
+        if u.password:
+            auth = f"{auth}:{unquote(u.password)}"
+        ob = {
+            "type": "hysteria2",
+            "tag": tag,
+            "server": u.hostname,
+            "server_port": u.port or 443,
+            "password": auth,
+            "tls": tls_obj(q, u.hostname, insecure_default=True),
+        }
+        obfs = qget(q, "obfs")
+        if obfs:
+            ob["obfs"] = {"type": obfs, "password": qget(q, "obfs-password", "obfs_password", default="")}
+        up, down = qget(q, "upmbps", "up"), qget(q, "downmbps", "down")
+        if up and str(up).isdigit():
+            ob["up_mbps"] = int(up)
+        if down and str(down).isdigit():
+            ob["down_mbps"] = int(down)
+        return ob, unquote(u.fragment) or None
+
+    # ---------------- anytls ----------------
+    if link.startswith("anytls://"):
+        u = urlparse(link)
+        q = parse_qs(u.query)
+        auth = unquote(u.username or "")
+        if u.password:
+            auth = f"{auth}:{unquote(u.password)}"
+        ob = {
+            "type": "anytls",
+            "tag": tag,
+            "server": u.hostname,
+            "server_port": u.port or 443,
+            "password": auth,
+            "tls": tls_obj(q, u.hostname, insecure_default=True),
+        }
+        return ob, unquote(u.fragment) or None
+
+    # ---------------- vless ----------------
+    if link.startswith("vless://"):
+        u = urlparse(link)
+        q = parse_qs(u.query)
+        ob = {
+            "type": "vless",
+            "tag": tag,
+            "server": u.hostname,
+            "server_port": u.port or 443,
+            "uuid": unquote(u.username or ""),
+        }
+        flow = qget(q, "flow")
+        if flow:
+            ob["flow"] = flow
+        sec = (qget(q, "security", default="none") or "none").lower()
+        if sec in ("tls", "reality"):
+            tls = tls_obj(q, u.hostname, insecure_default=(sec == "reality"))
+            if sec == "reality":
+                tls["reality"] = {
+                    "enabled": True,
+                    "public_key": qget(q, "pbk", default=""),
+                    "short_id": qget(q, "sid", default=""),
+                }
+            ob["tls"] = tls
+        net = (qget(q, "type", default="tcp") or "tcp").lower()
+        if net == "ws":
+            tr = {"type": "ws", "path": qget(q, "path", default="/")}
+            host = qget(q, "host")
+            if host:
+                tr["headers"] = {"Host": host}
+            ob["transport"] = tr
+        elif net == "grpc":
+            ob["transport"] = {"type": "grpc", "service_name": qget(q, "serviceName", "path", default="")}
+        elif net == "httpupgrade":
+            tr = {"type": "httpupgrade", "path": qget(q, "path", default="/")}
+            host = qget(q, "host")
+            if host:
+                tr["headers"] = {"Host": host}
+            ob["transport"] = tr
+        return ob, unquote(u.fragment) or None
+
+    # ---------------- trojan ----------------
+    if link.startswith("trojan://"):
+        u = urlparse(link)
+        q = parse_qs(u.query)
+        ob = {
+            "type": "trojan",
+            "tag": tag,
+            "server": u.hostname,
+            "server_port": u.port or 443,
+            "password": unquote(u.username or ""),
+            "tls": tls_obj(q, u.hostname),
+        }
+        net = (qget(q, "type", default="tcp") or "tcp").lower()
+        if net == "ws":
+            tr = {"type": "ws", "path": qget(q, "path", default="/")}
+            host = qget(q, "host")
+            if host:
+                tr["headers"] = {"Host": host}
+            ob["transport"] = tr
+        elif net == "grpc":
+            ob["transport"] = {"type": "grpc", "service_name": qget(q, "serviceName", default="")}
+        return ob, unquote(u.fragment) or None
+
+    # ---------------- shadowsocks ----------------
+    if link.startswith("ss://"):
+        body = link[5:]
+        frag = ""
+        if "#" in body:
+            body, frag = body.split("#", 1)
+        q = {}
+        if "?" in body:
+            body, qs = body.split("?", 1)
+            q = parse_qs(qs)
+        if "@" in body:
+            userinfo, hostpart = body.rsplit("@", 1)
+            method = password = ""
+            try:
+                dec = b64d(userinfo)
+                if ":" in dec:
+                    method, password = dec.split(":", 1)
+            except Exception:
+                pass
+            if not method:
+                plain = unquote(userinfo)
+                if ":" in plain:
+                    method, password = plain.split(":", 1)
+        else:
+            dec = b64d(body)
+            creds, hostpart = dec.rsplit("@", 1)
+            method, password = creds.split(":", 1)
+        hp = urlparse("ss://x@" + hostpart)
+        ob = {
+            "type": "shadowsocks",
+            "tag": tag,
+            "server": hp.hostname,
+            "server_port": hp.port or 443,
+            "method": method,
+            "password": password,
+        }
+        if truthy(qget(q, "plugin", default="") or ""):
+            pass
+        return ob, unquote(frag) or None
+
+    # ---------------- vmess ----------------
+    if link.startswith("vmess://"):
+        j = json.loads(b64d(link[8:]))
+        ob = {
+            "type": "vmess",
+            "tag": tag,
+            "server": j.get("add"),
+            "server_port": int(j.get("port") or 443),
+            "uuid": j.get("id"),
+            "security": j.get("scy") or "auto",
+            "alter_id": int(j.get("aid") or 0),
+        }
+        if str(j.get("tls", "")).lower() in ("tls", "true", "1"):
+            ob["tls"] = {
+                "enabled": True,
+                "server_name": j.get("sni") or j.get("host") or j.get("add"),
+                "insecure": True,
+            }
+        net = (j.get("net") or "tcp").lower()
+        if net == "ws":
+            tr = {"type": "ws", "path": j.get("path") or "/"}
+            if j.get("host"):
+                tr["headers"] = {"Host": j["host"]}
+            ob["transport"] = tr
+        elif net == "grpc":
+            ob["transport"] = {"type": "grpc", "service_name": j.get("path") or ""}
+        return ob, j.get("ps") or None
+
+    return None
+
+
+def slug(name):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name.strip()).strip("_")[:32]
+
+
+def split_links(raw):
+    parts = re.split(r"[\r\n,]+", raw or "")
+    return [p.strip() for p in parts if p.strip()]
+
+
+def build_config(links):
+    outbounds = []
+    for i, link in enumerate(links, 1):
+        try:
+            r = parse_uri(link, i)
+        except Exception as e:
+            print(f"[WARN] 节点 {i} 解析失败: {e}", flush=True)
+            continue
+        if not r:
+            print(f"[WARN] 节点 {i} 协议不支持或格式错误: {link[:24]}...", flush=True)
+            continue
+        ob, name = r
+        if name:
+            ob["tag"] = f"node-{i}-{slug(name)}"
+        outbounds.append(ob)
+        info(f"节点 {i}: {ob['tag']}  {ob['type']}  {ob.get('server')}:{ob.get('server_port')}")
+
+    if not outbounds:
+        print("[ERROR] 未识别到任何可用节点链接", flush=True)
+        sys.exit(1)
+
+    tags = [o["tag"] for o in outbounds]
+    route_final = tags[0]
+    if len(tags) > 1:
+        outbounds.append({
+            "type": "urltest",
+            "tag": "auto",
+            "outbounds": tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "3m",
+            "tolerance": 50,
+        })
+        route_final = "auto"
+    outbounds.append({"type": "direct", "tag": "direct"})
+
+    cfg = {
+        "log": {"level": "info", "timestamp": True},
+        "inbounds": [{
+            "type": "http",
+            "tag": "http-in",
+            "listen": "127.0.0.1",
+            "listen_port": LISTEN_PORT,
+        }],
+        "outbounds": outbounds,
+        "route": {"final": route_final},
+    }
+    return cfg, len(tags)
+
+
+def main():
+    raw = os.environ.get("NODE_LINK") or ""
+    links = split_links(raw)
+    if not links:
+        print("[ERROR] NODE_LINK 为空", flush=True)
+        sys.exit(1)
+    info(f"共识别到 {len(links)} 条节点链接")
+    cfg, n = build_config(links)
+    with open(OUT_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    info(f"config.json 已生成（本地 HTTP 代理 127.0.0.1:{LISTEN_PORT}）：{n} 个节点")
+
+
+if __name__ == "__main__":
+    main()
