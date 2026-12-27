@@ -54,6 +54,13 @@ jobs:
           pip install -r requirements.txt
           python -m patchright install chromium
           python -m patchright install-deps || true
+          # 安装真实 Google Chrome（patchright 官方推荐，Cloudflare Turnstile 通过率明显高于 bundled chromium）；失败则回退 chromium
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb \
+              && sudo apt-get install -y /tmp/chrome.deb \
+              && echo "✅ Google Chrome 已安装: $(google-chrome --version)" \
+              || echo "[WARN] Google Chrome 安装失败，回退 patchright chromium"
+          fi
 
       - name: 恢复浏览器缓存
         uses: actions/cache@v4
