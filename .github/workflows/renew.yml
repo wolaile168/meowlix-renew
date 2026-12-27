@@ -1,10 +1,15 @@
 name: Meowlix FreeGP Renew
 
 on:
-  schedule:
-    # 每天 05:15 UTC（北京时间 13:15）自动续期；按需修改
-    - cron: "15 5 * * *"
+  # 手动触发按钮
   workflow_dispatch:
+  # 支持被 Cloudflare 外部秒级唤醒，解决 GitHub 定时延迟慢的问题
+  # Cloudflare Worker 用 GitHub Token 调 POST /repos/<owner>/<repo>/dispatches  body: {"event_type":"active_cron"}
+  repository_dispatch:
+    types: [active_cron]
+  # 如仍想保留 GitHub 自带定时，可取消下面两行注释（与 Cloudflare 唤醒同时启用会触发两次，脚本对「未到时间」会静默跳过）
+  # schedule:
+  #   - cron: "15 5 * * *"
 
 permissions:
   actions: write
